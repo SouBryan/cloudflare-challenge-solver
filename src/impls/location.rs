@@ -80,6 +80,7 @@ location_part!(location_hash, "hash");
 pub fn request_navigation(realm: RealmId, url: &str) {
   host::log(format!("navigation requested realm {realm} {url}"));
   with(|host| host.misc.insert("navigation", Box::new((realm, url.to_string()))));
+  crate::impls::interact::navigate_page(realm, url);
 }
 
 h!(location_assign(scope, args, rv) {

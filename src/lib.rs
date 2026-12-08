@@ -24,9 +24,10 @@ mod transport;
 
 pub use drift::{Battery, Connection};
 pub use error::Error;
+pub use geo::time_zone;
 pub use http::{HttpRequest, HttpResponse, Reply, Transport};
 pub use identity::Identity;
-pub use options::{Options, DEFAULT_ROUNDS, DEFAULT_TUNNEL, DEFAULT_WAIT};
+pub use options::{Options, Traffic, DEFAULT_ROUNDS, DEFAULT_TUNNEL, DEFAULT_WAIT};
 pub use outcome::{Clearance, Exit, Fingerprint, MachineState, Outcome, Verdict};
 pub use pool::solve_many;
 pub use precursor::{refresh, Injection, Refresh};

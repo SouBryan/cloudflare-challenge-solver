@@ -2,7 +2,9 @@ use crate::drift::Sample;
 use crate::identity::Identity;
 use crate::transport::{Exit, Jar};
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
 pub struct Session {
   pub seed: u64,
@@ -12,6 +14,15 @@ pub struct Session {
   pub machine: &'static crate::machine::Machine,
   pub time_zone: Option<String>,
   exit: RwLock<Option<Exit>>,
+  halt: OnceLock<Halt>,
+  cancel: OnceLock<Arc<AtomicBool>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Halt {
+  HeapExhausted,
+  Cancelled,
+  NetworkStalled { host: String, limit: Duration },
 }
 
 impl Session {
@@ -23,7 +34,7 @@ impl Session {
   /// that machine's recorded files and that zone as the ICU default, so sessions on different
   /// machines and zones solve concurrently in one process.
   pub fn on_machine(seed: u64, identity: Option<Identity>, machine: &'static crate::machine::Machine, time_zone: Option<String>) -> Arc<Session> {
-    Arc::new(Session { seed, drift: Sample::now(seed), identity, jar: Arc::new(Mutex::new(Jar::new())), machine, time_zone, exit: RwLock::new(None) })
+    Arc::new(Session { seed, drift: Sample::now(seed), identity, jar: Arc::new(Mutex::new(Jar::new())), machine, time_zone, exit: RwLock::new(None), halt: OnceLock::new(), cancel: OnceLock::new() })
   }
 
   pub fn record_exit(&self, exit: Exit) {
@@ -34,6 +45,22 @@ impl Session {
 
   pub fn exit(&self) -> Option<Exit> {
     self.exit.read().ok().and_then(|slot| slot.clone())
+  }
+
+  pub fn halt(&self, reason: Halt) {
+    let _ = self.halt.set(reason);
+  }
+
+  pub fn halted(&self) -> Option<Halt> {
+    self.halt.get().cloned().or_else(|| self.cancelled().then_some(Halt::Cancelled))
+  }
+
+  pub fn set_cancel(&self, flag: Arc<AtomicBool>) {
+    let _ = self.cancel.set(flag);
+  }
+
+  fn cancelled(&self) -> bool {
+    self.cancel.get().is_some_and(|flag| flag.load(Ordering::Relaxed))
   }
 }
 
@@ -146,6 +173,14 @@ pub mod zone {
     }
     Ok(())
   }
+}
+
+pub fn try_current() -> Option<Arc<Session>> {
+  CURRENT.with(|current| current.try_borrow().ok().and_then(|session| session.clone()))
+}
+
+pub fn current_halted() -> bool {
+  CURRENT.with(|current| current.borrow().as_ref().is_some_and(|session| session.halt.get().is_some() || session.cancelled()))
 }
 
 pub fn current() -> Arc<Session> {

@@ -1,6 +1,7 @@
 use crate::http::Transport;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,10 @@ pub struct Options {
   pub allow_gpu_swap: bool,
   pub transport: Option<Arc<dyn Transport>>,
   pub max_rounds: usize,
+  pub request_timeout: Option<Duration>,
+  pub document_wait: Option<Duration>,
+  pub traffic: Option<Arc<Traffic>>,
+  pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for Options {
@@ -38,6 +43,10 @@ impl fmt::Debug for Options {
       .field("synthetic", &self.synthetic)
       .field("allow_gpu_swap", &self.allow_gpu_swap)
       .field("max_rounds", &self.max_rounds)
+      .field("request_timeout", &self.request_timeout)
+      .field("document_wait", &self.document_wait)
+      .field("traffic", &self.traffic.is_some())
+      .field("cancel", &self.cancel.is_some())
       .field("transport", &self.transport.is_some())
       .finish()
   }
@@ -45,7 +54,7 @@ impl fmt::Debug for Options {
 
 impl Options {
   pub fn new(url: impl Into<String>) -> Self {
-    Options { url: url.into(), wait: DEFAULT_WAIT, machine: None, proxy: None, v8_flags: None, seed: None, country: None, detect_country: false, synthetic: false, allow_gpu_swap: false, transport: None, max_rounds: DEFAULT_ROUNDS }
+    Options { url: url.into(), wait: DEFAULT_WAIT, machine: None, proxy: None, v8_flags: None, seed: None, country: None, detect_country: false, synthetic: false, allow_gpu_swap: false, transport: None, max_rounds: DEFAULT_ROUNDS, request_timeout: None, document_wait: None, traffic: None, cancel: None }
   }
 
   pub fn with_wait(mut self, wait: Duration) -> Self {
@@ -97,6 +106,31 @@ impl Options {
     self
   }
 
+  /// Any one live request that takes longer than this stops the whole solve: a slow exit fails
+  /// fast instead of using the full wait.
+  pub fn with_request_timeout(mut self, limit: Duration) -> Self {
+    self.request_timeout = Some(limit);
+    self
+  }
+
+  /// How long the first page request may take before the solve gives up on the exit.
+  pub fn with_document_wait(mut self, wait: Duration) -> Self {
+    self.document_wait = Some(wait);
+    self
+  }
+
+  /// Adds this solve's estimated wire bytes to a counter shared across solves.
+  pub fn with_traffic(mut self, traffic: Arc<Traffic>) -> Self {
+    self.traffic = Some(traffic);
+    self
+  }
+
+  /// Setting the flag stops the solve at its next checkpoint with `Error::Cancelled`.
+  pub fn with_cancel(mut self, flag: Arc<AtomicBool>) -> Self {
+    self.cancel = Some(flag);
+    self
+  }
+
   pub fn with_transport(mut self, transport: Arc<dyn Transport>) -> Self {
     self.transport = Some(transport);
     self
@@ -106,5 +140,32 @@ impl Options {
     self.synthetic = true;
     self.allow_gpu_swap = true;
     self
+  }
+}
+
+/// Estimated wire bytes, both directions. Bodies are counted as received (compressed); headers,
+/// framing and TLS handshakes are added as fixed estimates.
+#[derive(Debug, Default)]
+pub struct Traffic {
+  up: AtomicU64,
+  down: AtomicU64,
+}
+
+impl Traffic {
+  pub fn add(&self, up: u64, down: u64) {
+    self.up.fetch_add(up, Ordering::Relaxed);
+    self.down.fetch_add(down, Ordering::Relaxed);
+  }
+
+  pub fn up(&self) -> u64 {
+    self.up.load(Ordering::Relaxed)
+  }
+
+  pub fn down(&self) -> u64 {
+    self.down.load(Ordering::Relaxed)
+  }
+
+  pub fn total(&self) -> u64 {
+    self.up() + self.down()
   }
 }

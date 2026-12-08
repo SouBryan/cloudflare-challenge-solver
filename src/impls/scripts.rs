@@ -63,6 +63,11 @@ pub fn execute<'s>(scope: &mut v8::PinScope<'s, '_>, node: NodeId, source: &str,
   let doc = dom(|dom| dom.node(node).doc);
   let previous = dom_mut(|dom| std::mem::replace(&mut dom.doc_data_mut(doc).current_script, Some(node)));
   host::log(format!("script run realm {realm} {} bytes {}", source.len(), &url[..url.len().min(100)]));
+  if let Ok(directory) = std::env::var("CF_DUMP_SCRIPTS") {
+    let name = format!("{directory}/realm{realm}-{}-{}.js", source.len(), url.chars().map(|character| if character.is_ascii_alphanumeric() { character } else { '_' }).collect::<String>().chars().rev().take(40).collect::<String>());
+    let _ = std::fs::create_dir_all(&directory);
+    let _ = std::fs::write(name, source);
+  }
   host::run_script(scope, realm, source, url, line, 0);
   dom_mut(|dom| dom.doc_data_mut(doc).current_script = previous);
   crate::impls::node::run_insertion_steps(scope);

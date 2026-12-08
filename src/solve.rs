@@ -48,13 +48,16 @@ pub fn solve(options: &Options) -> Result<Outcome, Error> {
   let identity = options.synthetic.then(|| identity::synthesise(seed, options.allow_gpu_swap, zone.as_deref())).flatten();
   session::enter(Session::on_machine(seed, identity, machine, zone));
   let session = session::current();
+  if let Some(cancel) = &options.cancel {
+    session.set_cancel(cancel.clone());
+  }
   if let Some(identity) = session.identity.as_ref() {
     host::log(format!("identity {} {} cores {} GB {}x{} @{}x {} {:?}", identity.gpu, identity.cores, identity.memory, identity.screen.0, identity.screen.1, identity.device_pixel_ratio, identity.time_zone, identity.languages));
   }
   initialise_engine(options.v8_flags.as_deref());
   let outgoing = match options.transport {
     Some(_) => None,
-    None => Some(transport::start(vec![host_name.clone(), "challenges.cloudflare.com".into()], options.proxy.clone(), session.jar.clone())),
+    None => Some(transport::start(vec![host_name.clone(), "challenges.cloudflare.com".into()], options.proxy.clone(), session.clone(), options.request_timeout, options.traffic.clone())),
   };
   let mut pending = Pending::Fetch;
   let mut escalated = false;
@@ -155,11 +158,13 @@ fn round(options: &Options, outgoing: &Option<transport::Outgoing>, pending: Pen
       net::send_following(document_request(&options.url), Box::new(move |_scope, response| {
         *document.borrow_mut() = Some(response);
       }));
-      runtime::run_until(scope, deadline, || slot.borrow().is_some());
+      let document_deadline = options.document_wait.map_or(deadline, |wait| deadline.min(Instant::now() + wait));
+      runtime::run_until(scope, document_deadline, || slot.borrow().is_some());
+      stop_if_halted(started)?;
       let response = match slot.borrow_mut().take() {
         Some(Ok(response)) => response,
         Some(Err(reason)) => return Err(Error::Document(reason)),
-        None => return Err(Error::Document("timed out".into())),
+        None => return Err(Error::Document(format!("no response within {:.0} ms", started.elapsed().as_secs_f64() * 1000.0))),
       };
       host::log(format!("document {} {} bytes at {:.0} ms", response.status, response.body.len(), started.elapsed().as_secs_f64() * 1000.0));
       if !challenge_page(response.status, &response.headers, &response.body) {
@@ -173,9 +178,11 @@ fn round(options: &Options, outgoing: &Option<transport::Outgoing>, pending: Pen
   host::set_nav_start(realm, 0.0);
   impls::performance::document_response(realm, &page);
   impls::scripts::load_document(scope, realm, &html);
+  stop_if_halted(started)?;
   let mut clicked = false;
   loop {
     runtime::run_until(scope, deadline, || (!clicked && impls::trace::has_message("interactiveBegin")) || impls::interact::navigation_done().is_some());
+    stop_if_halted(started)?;
     if !clicked && impls::trace::has_message("interactiveBegin") && impls::interact::navigation_done().is_none() {
       clicked = true;
       let context = host::context_of(scope, realm);
@@ -185,6 +192,7 @@ fn round(options: &Options, outgoing: &Option<transport::Outgoing>, pending: Pen
     }
     break;
   }
+  stop_if_halted(started)?;
   log_timings(started);
   let errors = host::with(|host| host.errors.clone());
   let escalated = impls::trace::has_message("interactiveBegin");
@@ -225,11 +233,43 @@ fn resolve_country(options: &Options) -> Result<Option<String>, Error> {
   Ok(None)
 }
 
+const HEAP_GRACE_BYTES: usize = 32 << 20;
+
+pub(crate) fn heap_limit_mb() -> usize {
+  std::env::var("CF_HEAP_MB").ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(192)
+}
+
 pub(crate) fn new_isolate() -> v8::OwnedIsolate {
-  let heap = std::env::var("CF_HEAP_MB").ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(192);
-  let mut isolate = v8::Isolate::new(v8::CreateParams::default().heap_limits(2 << 20, heap << 20));
+  isolate_with_heap(heap_limit_mb())
+}
+
+// Without the callback V8 aborts the whole process at the limit, killing every concurrent solve.
+fn isolate_with_heap(heap_mb: usize) -> v8::OwnedIsolate {
+  let mut isolate = v8::Isolate::new(v8::CreateParams::default().heap_limits(2 << 20, heap_mb << 20));
   isolate.date_time_configuration_change_notification(v8::TimeZoneDetection::Skip);
+  let handle = Box::new(isolate.thread_safe_handle());
+  let data = &*handle as *const v8::IsolateHandle as *mut std::ffi::c_void;
+  isolate.set_slot(handle);
+  isolate.add_near_heap_limit_callback(near_heap_limit, data);
   isolate
+}
+
+unsafe extern "C" fn near_heap_limit(data: *mut std::ffi::c_void, current_heap_limit: usize, _initial_heap_limit: usize) -> usize {
+  let handle = unsafe { &*(data as *const v8::IsolateHandle) };
+  handle.terminate_execution();
+  if let Some(session) = session::try_current() {
+    session.halt(session::Halt::HeapExhausted);
+  }
+  current_heap_limit + HEAP_GRACE_BYTES
+}
+
+fn stop_if_halted(started: Instant) -> Result<(), Error> {
+  match session::current().halted() {
+    None => Ok(()),
+    Some(session::Halt::HeapExhausted) => Err(Error::HeapExhausted { limit_mb: heap_limit_mb(), elapsed: started.elapsed() }),
+    Some(session::Halt::Cancelled) => Err(Error::Cancelled { elapsed: started.elapsed() }),
+    Some(session::Halt::NetworkStalled { host, limit }) => Err(Error::NetworkStalled { host, limit, elapsed: started.elapsed() }),
+  }
 }
 
 fn initialise_engine(flags: Option<&str>) {
@@ -301,7 +341,7 @@ fn fingerprint() -> Fingerprint {
 
 #[cfg(test)]
 mod tests {
-  use super::{initialise_engine, new_isolate};
+  use super::{initialise_engine, isolate_with_heap, new_isolate};
   use crate::session::{self, Session};
   use std::sync::{Arc, Barrier};
 
@@ -323,6 +363,37 @@ mod tests {
       }
       seen
     })
+  }
+
+  #[test]
+  fn heap_limit_stops_only_its_own_session() {
+    initialise_engine(None);
+    let runaway = std::thread::spawn(|| {
+      session::enter(Session::new(7, None));
+      let isolate = &mut isolate_with_heap(16);
+      v8::scope!(let scope, isolate);
+      let context = v8::Context::new(scope, Default::default());
+      let scope = &mut v8::ContextScope::new(scope, context);
+      let source = v8::String::new(scope, "const kept = []; for (;;) kept.push(new Array(4096).fill(kept.length));").expect("source");
+      let script = v8::Script::compile(scope, source, None).expect("compile");
+      (script.run(scope).is_none(), session::current_halted())
+    });
+    let (stopped, flagged) = runaway.join().expect("runaway thread");
+    assert!(stopped, "runaway script kept running");
+    assert!(flagged, "session not marked heap exhausted");
+    std::thread::spawn(|| {
+      session::enter(Session::new(8, None));
+      let isolate = &mut new_isolate();
+      v8::scope!(let scope, isolate);
+      let context = v8::Context::new(scope, Default::default());
+      let scope = &mut v8::ContextScope::new(scope, context);
+      let source = v8::String::new(scope, "6 * 7").expect("source");
+      let script = v8::Script::compile(scope, source, None).expect("compile");
+      assert_eq!(script.run(scope).expect("run").to_rust_string_lossy(scope), "42");
+      assert!(!session::current_halted());
+    })
+    .join()
+    .expect("healthy thread");
   }
 
   #[test]

@@ -48,12 +48,22 @@ thread_local! {
   static THREADS: RefCell<HashMap<ObjId, Sender<ToWorker>>> = RefCell::new(HashMap::new());
 }
 
+fn debug_dump<'s>(scope: &mut v8::PinScope<'s, '_>, worker: ObjId, direction: &str, value: v8::Local<'s, v8::Value>) {
+  let Ok(directory) = std::env::var("CF_DUMP_WORKERS") else { return };
+  let text = v8::json::stringify(scope, value).map(|text| text.to_rust_string_lossy(scope)).unwrap_or_else(|| "<unserializable>".into());
+  use std::io::Write;
+  if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{directory}/worker-{worker}.messages")) {
+    let _ = writeln!(file, "{direction} {text}");
+  }
+}
+
 pub fn active() -> usize {
   ACTIVE.with(|active| active.get())
 }
 
 pub fn post_to_owner<'s>(scope: &mut v8::PinScope<'s, '_>, value: v8::Local<'s, v8::Value>) -> Option<bool> {
   let link = LINK.with(|link| link.borrow().as_ref().map(|(sender, worker)| (sender.clone(), *worker)))?;
+  debug_dump(scope, link.1, "out", value);
   let Some(bytes) = serialize(scope, value) else { return Some(false) };
   let _ = link.0.send(Event::WorkerMessage(link.1, bytes));
   Some(true)
@@ -113,6 +123,9 @@ fn run(worker: ObjId, url: String, origin: String, isolated: bool, source: Strin
   net::install(backend);
   let realm = create_realm(scope, &url, &origin, isolated);
   let created = begun.elapsed().as_secs_f64() * 1000.0;
+  if let Ok(directory) = std::env::var("CF_DUMP_WORKERS") {
+    let _ = std::fs::write(format!("{directory}/worker-{worker}.js"), &source);
+  }
   host::run_script(scope, realm, &source, &url, 0, 0);
   host::log(format!("worker thread {worker} ready: realm {created:.1} ms, script {:.1} ms", begun.elapsed().as_secs_f64() * 1000.0));
   loop {
@@ -126,7 +139,7 @@ fn run(worker: ObjId, url: String, origin: String, isolated: bool, source: Strin
         Err(std::sync::mpsc::TryRecvError::Empty) => break,
       }
     }
-    if with(|host| host.realms[realm as usize].closed) {
+    if with(|host| host.realms[realm as usize].closed) || crate::session::current_halted() {
       return;
     }
     crate::runtime::run_until(scope, Instant::now() + Duration::from_millis(5), || false);
@@ -146,6 +159,18 @@ fn deliver(realm: RealmId, bytes: Vec<u8>) {
     realm,
     Box::new(move |scope| {
       let Some(value) = deserialize(scope, &bytes) else { return };
+      if let Some((_, worker)) = LINK.with(|link| link.borrow().clone()) {
+        debug_dump(scope, worker, "in", value);
+      }
+      if crate::impls::pow::enabled() && value.is_string() {
+        let code = value.to_rust_string_lossy(scope);
+        if let Some(job) = crate::impls::pow::parse(&code) {
+          let context = host::context_of(scope, realm);
+          let scope = &mut v8::ContextScope::new(scope, context);
+          crate::impls::pow::run(scope, &job);
+          return;
+        }
+      }
       let stamp = crate::impls::performance::now(realm);
       let mut event = EventData::new("message", false, false, true, stamp);
       event.data = Some(v8::Global::new(scope, value));

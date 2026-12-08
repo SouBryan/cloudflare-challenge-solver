@@ -126,7 +126,7 @@ pub fn idle_totals() -> (f64, f64) {
 
 pub fn run_until<'s>(scope: &mut v8::PinScope<'s, '_>, deadline: Instant, mut done: impl FnMut() -> bool) {
   loop {
-    if done() || Instant::now() >= deadline {
+    if done() || Instant::now() >= deadline || crate::session::current_halted() {
       return;
     }
     if pump_platform(scope) {

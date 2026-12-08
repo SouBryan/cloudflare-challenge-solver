@@ -188,6 +188,42 @@ pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
   host::log("checkbox clicked");
   true
 }
+fn start_navigation(method: &str, url: String, body: Option<Vec<u8>>, referrer: Option<String>, label: &'static str) {
+  with(|host| host.misc.insert("final-navigation", Box::new(Navigation { url: url.clone(), status: None, protocol: String::new(), body: Vec::new(), headers: Vec::new() })));
+  let request = Request { method: method.into(), url, headers: Vec::new(), body, context: label, kind: "document", referrer };
+  net::send_following(
+    request,
+    Box::new(move |_scope, response| {
+      with(|host| {
+        if let Some(navigation) = host.misc.get_mut("final-navigation").and_then(|value| value.downcast_mut::<Navigation>()) {
+          match response {
+            Ok(response) => {
+              navigation.status = Some(response.status);
+              navigation.protocol = response.protocol;
+              navigation.url = response.url;
+              navigation.headers = response.headers;
+              navigation.body = response.body;
+            }
+            Err(_) => navigation.status = Some(0),
+          }
+        }
+      });
+    }),
+  );
+}
+
+/// Follows a script-driven navigation of the challenge page itself, the way challenges that reload instead of submitting a form finish.
+pub fn navigate_page(realm: RealmId, url: &str) {
+  let page = with(|host| host.realms.get(realm as usize).map(|realm| realm.kind == host::RealmKind::Page).unwrap_or(false));
+  if !page || with(|host| host.misc.contains_key("final-navigation")) {
+    return;
+  }
+  let referrer = with(|host| host.realms[realm as usize].url.clone());
+  let label = with(|host| host.realms[realm as usize].label);
+  host::log(format!("following navigation {}", &url[..url.len().min(110)]));
+  start_navigation("GET", url.to_string(), None, Some(referrer), label);
+}
+
 pub fn submit_form<'s>(scope: &mut v8::PinScope<'s, '_>, form: NodeId) {
   let _ = scope;
   let Some(realm) = crate::impls::scripts::realm_of_node(form) else { return };
@@ -221,27 +257,7 @@ pub fn submit_form<'s>(scope: &mut v8::PinScope<'s, '_>, form: NodeId) {
   host::log(format!("form submitted {method} {}", &action[..action.len().min(110)]));
   let label = with(|host| host.realms[realm as usize].label);
   let url = if method == "GET" { format!("{}?{}", action.split('?').next().unwrap_or(&action), body) } else { action.clone() };
-  with(|host| host.misc.insert("final-navigation", Box::new(Navigation { url: url.clone(), status: None, protocol: String::new(), body: Vec::new(), headers: Vec::new() })));
-  let request = Request { method: method.clone(), url, headers: Vec::new(), body: if method == "GET" { None } else { Some(body.into_bytes()) }, context: label, kind: "document", referrer: Some(doc_url) };
-  net::send_following(
-    request,
-    Box::new(move |_scope, response| {
-      with(|host| {
-        if let Some(navigation) = host.misc.get_mut("final-navigation").and_then(|value| value.downcast_mut::<Navigation>()) {
-          match response {
-            Ok(response) => {
-              navigation.status = Some(response.status);
-              navigation.protocol = response.protocol;
-              navigation.url = response.url;
-              navigation.headers = response.headers;
-              navigation.body = response.body;
-            }
-            Err(_) => navigation.status = Some(0),
-          }
-        }
-      });
-    }),
-  );
+  start_navigation(&method, url, if method == "GET" { None } else { Some(body.into_bytes()) }, Some(doc_url), label);
 }
 
 pub fn navigation_done() -> Option<Navigated> {

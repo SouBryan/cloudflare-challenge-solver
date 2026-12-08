@@ -98,6 +98,9 @@ pub(crate) fn store_cookies(jar: &mut Jar, host: &str, values: &[String]) {
     let Some(index) = pair.find('=') else { continue };
     let name = pair[..index].trim().to_string();
     let cookie = pair[index + 1..].trim().to_string();
+    if std::env::var("CF_LOG").is_ok() {
+      eprintln!("         set-cookie {host} {name} {} chars", cookie.len());
+    }
     let lower = value.to_ascii_lowercase();
     entry.retain(|(existing, _)| *existing != name);
     if !(lower.contains("max-age=-") || lower.contains("max-age=0") || lower.contains("expires=thu, 01 jan 1970")) {
@@ -246,7 +249,16 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
   })
 }
 
-pub fn start(allowed: Vec<String>, proxy: Option<String>, jar: Arc<Mutex<Jar>>) -> Outgoing {
+const REQUEST_OVERHEAD_UP: u64 = 600;
+const RESPONSE_OVERHEAD_DOWN: u64 = 300;
+const HANDSHAKES_UP: u64 = 4_000;
+const HANDSHAKES_DOWN: u64 = 12_000;
+
+pub fn start(allowed: Vec<String>, proxy: Option<String>, session: Arc<crate::session::Session>, request_timeout: Option<std::time::Duration>, traffic: Option<Arc<crate::Traffic>>) -> Outgoing {
+  let jar = session.jar.clone();
+  if let Some(traffic) = &traffic {
+    traffic.add(HANDSHAKES_UP, HANDSHAKES_DOWN);
+  }
   let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(u64, Request, Sender<crate::net::Event>)>();
   let profile = Arc::new(profile());
   runtime().spawn(async move {
@@ -260,8 +272,27 @@ pub fn start(allowed: Vec<String>, proxy: Option<String>, jar: Arc<Mutex<Jar>>) 
       let jar = jar.clone();
       let profile = profile.clone();
       let allowed = allowed.clone();
+      let session = session.clone();
+      let traffic = traffic.clone();
       tokio::spawn(async move {
-        let result = perform(&client, &profile, &jar, &allowed, request).await;
+        let sent = request.body.as_ref().map_or(0, |body| body.len() as u64) + REQUEST_OVERHEAD_UP;
+        let result = match request_timeout {
+          None => perform(&client, &profile, &jar, &allowed, request).await,
+          Some(limit) => {
+            let host = url::Url::parse(&request.url).ok().and_then(|url| url.host_str().map(str::to_string)).unwrap_or_default();
+            match tokio::time::timeout(limit, perform(&client, &profile, &jar, &allowed, request)).await {
+              Ok(result) => result,
+              Err(_) => {
+                session.halt(crate::session::Halt::NetworkStalled { host, limit });
+                Err(format!("no answer within {} ms", limit.as_millis()))
+              }
+            }
+          }
+        };
+        if let Some(traffic) = &traffic {
+          let received = result.as_ref().map_or(0, |response| response.encoded_size as u64 + RESPONSE_OVERHEAD_DOWN);
+          traffic.add(sent, received);
+        }
         let _ = replies.send(crate::net::Event::Net(id, result));
       });
     }
@@ -293,6 +324,9 @@ async fn perform(client: &wreq::Client, profile: &Profile, jar: &Arc<Mutex<Jar>>
     let jar = jar.lock().unwrap();
     headers_for(profile, &jar, &request)
   };
+  if request.kind == "document" && std::env::var("CF_LOG").is_ok() {
+    eprintln!("         {} {} headers {:?}", request.method, &request.url[..request.url.len().min(80)], headers.iter().map(|(name, value)| format!("{name}={}", &value[..value.len().min(40)])).collect::<Vec<_>>());
+  }
   let method = wreq::Method::from_bytes(request.method.as_bytes()).map_err(|error| error.to_string())?;
   let mut builder = client.request(method, url.as_str()).version(wreq::Version::HTTP_2);
   let mut map = wreq::header::HeaderMap::new();
@@ -359,4 +393,42 @@ pub(crate) fn decode_body(raw: &[u8], encoding: &str) -> Vec<u8> {
     _ => false,
   };
   if decoded { out } else { raw.to_vec() }
+}
+
+#[cfg(test)]
+mod tests {
+  use crate::session::{Halt, Session};
+  use std::time::{Duration, Instant};
+
+  #[test]
+  fn a_request_past_its_timeout_halts_the_session() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let port = listener.local_addr().expect("address").port();
+    let held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+    let session = Session::new(3, None);
+    let traffic = std::sync::Arc::new(crate::Traffic::default());
+    let outgoing = super::start(vec!["127.0.0.1".into()], None, session.clone(), Some(Duration::from_millis(300)), Some(traffic.clone()));
+    let (replies, events) = std::sync::mpsc::channel();
+    let request = crate::net::Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: Vec::new(), body: None, context: "page", kind: "document", referrer: None };
+    let started = Instant::now();
+    outgoing.send((1, request, replies)).expect("send");
+    let event = events.recv_timeout(Duration::from_secs(5)).expect("reply");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let crate::net::Event::Net(1, Err(reason)) = event else { panic!("expected a failed request") };
+    assert!(reason.contains("no answer within 300 ms"), "{reason}");
+    assert_eq!(session.halted(), Some(Halt::NetworkStalled { host: "127.0.0.1".into(), limit: Duration::from_millis(300) }));
+    assert_eq!(traffic.up(), super::HANDSHAKES_UP + super::REQUEST_OVERHEAD_UP);
+    assert_eq!(traffic.down(), super::HANDSHAKES_DOWN);
+    drop(held);
+  }
+
+  #[test]
+  fn a_set_cancel_flag_halts_the_session() {
+    let session = Session::new(4, None);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.set_cancel(flag.clone());
+    assert_eq!(session.halted(), None);
+    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(session.halted(), Some(Halt::Cancelled));
+  }
 }

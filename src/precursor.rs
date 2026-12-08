@@ -63,7 +63,7 @@ pub fn refresh(options: &Options, html: &str) -> Result<Refresh, Error> {
     Some(_) => None,
     None => {
       let host_name = url::Url::parse(&options.url).ok().and_then(|url| url.host_str().map(str::to_string)).ok_or_else(|| Error::Target("no host".into()))?;
-      Some(transport::start(vec![host_name, "challenges.cloudflare.com".into()], options.proxy.clone(), session.jar.clone()))
+      Some(transport::start(vec![host_name, "challenges.cloudflare.com".into()], options.proxy.clone(), session.clone(), options.request_timeout, options.traffic.clone()))
     }
   };
   let before = clearance_cookie(&session);

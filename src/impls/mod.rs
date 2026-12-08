@@ -19,6 +19,7 @@ pub mod navigator;
 pub mod network;
 pub mod node;
 pub mod performance;
+pub mod pow;
 pub mod scripts;
 pub mod text_metrics;
 pub mod trace;
