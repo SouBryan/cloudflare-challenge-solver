@@ -1,0 +1,45 @@
+﻿name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: instalar deps (linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake clang ninja-build
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+      - name: build
+        run: cargo build --release
+        continue-on-error: true
+      - name: listar artefatos
+        shell: bash
+        run: ls -la target/release/ 2>/dev/null || dir target\\release
+        continue-on-error: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cf-solve-${{ runner.os }}
+          path: |
+            target/release/cf-solve
+            target/release/cf-solve.exe
+            target/release/cf-sites
+            target/release/cf-sites.exe
+          if-no-files-found: warn
